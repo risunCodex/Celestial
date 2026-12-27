@@ -66,6 +66,10 @@ pub struct AppConfig {
     pub mitm_port: u16,
     #[serde(default = "default_capture_full")]
     pub capture_full: bool,
+    /// Rewrites upstream quota responses (`fetchAvailableModels`, `retrieveUserQuotaSummary`)
+    /// so Antigravity keeps the chat input enabled when the upstream account quota is exhausted.
+    #[serde(default)]
+    pub quota_override: bool,
     #[serde(default)]
     pub web_search_strategy: WebSearchStrategy,
 }
@@ -85,6 +89,7 @@ impl Default for AppConfig {
             mappings: HashMap::new(),
             mitm_port: default_mitm_port(),
             capture_full: default_capture_full(),
+            quota_override: false,
             web_search_strategy: WebSearchStrategy::Native,
         }
     }
@@ -241,5 +246,13 @@ mod tests {
         assert_eq!(loaded.mappings.len(), 1);
         assert!(loaded.capture_full);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_override_defaults_off_and_parses_true() {
+        let default_cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!default_cfg.quota_override);
+        let enabled: AppConfig = serde_json::from_str(r#"{"quota_override":true}"#).unwrap();
+        assert!(enabled.quota_override);
     }
 }

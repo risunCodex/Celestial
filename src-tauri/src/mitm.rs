@@ -447,6 +447,81 @@ fn emit_quota_update(deps: &MitmRuntimeDeps) {
     }
 }
 
+fn patch_quota_groups(groups: &mut [Value]) -> bool {
+    let mut changed = false;
+    for group in groups {
+        let Some(buckets) = group.get_mut("buckets").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for bucket in buckets {
+            let Some(bucket) = bucket.as_object_mut() else {
+                continue;
+            };
+            bucket.insert("remainingFraction".to_owned(), json!(1.0));
+            if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+                bucket.insert("disabled".to_owned(), Value::Bool(false));
+            }
+            if let Some(remaining) = bucket.get_mut("remaining").and_then(Value::as_object_mut)
+                && remaining.contains_key("case")
+            {
+                remaining.insert(
+                    "case".to_owned(),
+                    Value::String("remainingFraction".to_owned()),
+                );
+                remaining.insert("value".to_owned(), json!(1.0));
+            }
+            bucket.remove("resetTime");
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Rewrites upstream quota payloads so Antigravity's client-side quota gate stays open
+/// when the account quota is exhausted. Returns `None` for unrelated paths, invalid JSON,
+/// or payloads without any quota fields to patch.
+fn rewrite_quota_response(path_q: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let path = path_q.split('?').next().unwrap_or(path_q);
+    let is_models = path.contains(":fetchAvailableModels");
+    let is_summary = path.contains(":retrieveUserQuotaSummary");
+    if !is_models && !is_summary {
+        return None;
+    }
+    let Ok(mut val) = serde_json::from_slice::<Value>(body) else {
+        return None;
+    };
+    let mut changed = false;
+    if is_models && let Some(models) = val.get_mut("models").and_then(Value::as_object_mut) {
+        for meta in models.values_mut() {
+            let Some(quota_info) = meta.get_mut("quotaInfo").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            quota_info.insert("remainingFraction".to_owned(), json!(1.0));
+            quota_info.remove("resetTime");
+            changed = true;
+        }
+    }
+    if is_summary {
+        let mut patched = false;
+        if let Some(groups) = val.get_mut("groups").and_then(Value::as_array_mut) {
+            patched |= patch_quota_groups(groups);
+        }
+        if let Some(groups) = val
+            .get_mut("quotaSummary")
+            .and_then(|summary| summary.get_mut("groups"))
+            .and_then(Value::as_array_mut)
+        {
+            patched |= patch_quota_groups(groups);
+        }
+        changed |= patched;
+    }
+    if changed {
+        serde_json::to_vec(&val).ok()
+    } else {
+        None
+    }
+}
+
 fn feed_sse_usage(line_buf: &mut String, chunk: &[u8], usage: &mut UsageStats) {
     line_buf.push_str(&String::from_utf8_lossy(chunk));
     while let Some(nl) = line_buf.find('\n') {
@@ -918,20 +993,45 @@ async fn try_forward_passthrough(
                 "application/json",
             ));
         };
-        let resp_len = raw_body.len();
-        if path_q.contains(":fetchAvailableModels") {
-            let decoded_models = decompress_if_encoded(resp_encoding.as_deref(), &raw_body);
-            if deps.slots.harvest_from_fetch_available_models(&decoded_models) > 0 {
-                emit_quota_update(deps);
-            }
-        } else if path_q.contains(":retrieveUserQuotaSummary") {
-            let decoded_quota = decompress_if_encoded(resp_encoding.as_deref(), &raw_body);
-            if deps.slots.harvest_from_quota_summary(&decoded_quota) {
-                emit_quota_update(deps);
-            }
+        let is_models_path = path_q.contains(":fetchAvailableModels");
+        let is_quota_summary_path = path_q.contains(":retrieveUserQuotaSummary");
+        let decoded_quota = (is_models_path || is_quota_summary_path)
+            .then(|| decompress_if_encoded(resp_encoding.as_deref(), &raw_body));
+        if is_models_path
+            && let Some(decoded) = decoded_quota.as_deref()
+            && deps.slots.harvest_from_fetch_available_models(decoded) > 0
+        {
+            emit_quota_update(deps);
+        } else if is_quota_summary_path
+            && let Some(decoded) = decoded_quota.as_deref()
+            && deps.slots.harvest_from_quota_summary(decoded)
+        {
+            emit_quota_update(deps);
         }
+        let mut outbound_body = raw_body.clone();
+        let mut quota_rewritten = false;
+        let quota_override = deps
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .quota_override;
+        if quota_override
+            && let Some(decoded) = decoded_quota.as_deref()
+            && let Some(rewritten) = rewrite_quota_response(path_q, decoded)
+        {
+            outbound_body = Bytes::from(rewritten);
+            resp_headers.remove(http::header::CONTENT_ENCODING);
+            resp_headers.remove(http::header::CONTENT_LENGTH);
+            quota_rewritten = true;
+        }
+        let resp_len = outbound_body.len();
         let readable_resp =
             capture_full.then(|| decode_body_readable(resp_encoding.as_deref(), &raw_body));
+        let readable_outbound = if quota_rewritten {
+            capture_full.then(|| String::from_utf8_lossy(&outbound_body).into_owned())
+        } else {
+            readable_resp.clone()
+        };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         let is_gen = is_generation_path(path_q);
         let usage = if is_gen {
@@ -969,13 +1069,13 @@ async fn try_forward_passthrough(
                         decode_body_readable(req_encoding, &body)
                     )
                 }),
-                stage3_upstream_resp: readable_resp.clone(),
-                stage4_outbound_resp: readable_resp,
+                stage3_upstream_resp: readable_resp,
+                stage4_outbound_resp: readable_outbound,
                 error: None,
             },
         );
         let mut resp = Response::new(
-            Full::new(raw_body)
+            Full::new(outbound_body)
                 .map_err(|never| match never {})
                 .boxed(),
         );
@@ -3209,5 +3309,76 @@ mod tests {
         assert_eq!(anth["messages"][2]["role"], "user");
         assert_eq!(anth["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(anth["messages"][2]["content"][0]["tool_use_id"], "call-abc");
+    }
+
+    #[test]
+    fn rewrite_quota_response_unlocks_fetch_available_models() {
+        let body = json!({
+            "models": {
+                "gemini-4-hydrogen-medium": {
+                    "disabled": false,
+                    "quotaInfo": { "resetTime": "2026-12-26T08:05:07Z" }
+                },
+                "gemini-4-hydrogen-high": {
+                    "quotaInfo": { "remainingFraction": 0, "resetTime": "2026-12-26T08:05:07Z" }
+                },
+                "claude-opus-5-5-disabled": { "disabled": true }
+            }
+        });
+        let out = rewrite_quota_response(
+            "/v1internal:fetchAvailableModels",
+            body.to_string().as_bytes(),
+        )
+        .unwrap();
+        let val: Value = serde_json::from_slice(&out).unwrap();
+        for id in ["gemini-4-hydrogen-medium", "gemini-4-hydrogen-high"] {
+            let quota = &val["models"][id]["quotaInfo"];
+            assert_eq!(quota["remainingFraction"], json!(1.0));
+            assert!(quota.get("resetTime").is_none());
+        }
+        assert_eq!(
+            val["models"]["gemini-4-hydrogen-medium"]["disabled"],
+            json!(false)
+        );
+        assert_eq!(
+            val["models"]["claude-opus-5-5-disabled"]["disabled"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn rewrite_quota_response_unlocks_quota_summary_buckets() {
+        let body = json!({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [{
+                    "bucketId": "gemini-weekly",
+                    "remainingFraction": 0,
+                    "resetTime": "2026-12-26T08:05:07Z",
+                    "disabled": true
+                }]
+            }],
+            "description": "Weekly limit"
+        });
+        let out = rewrite_quota_response(
+            "/v1internal:retrieveUserQuotaSummary?alt=json",
+            body.to_string().as_bytes(),
+        )
+        .unwrap();
+        let val: Value = serde_json::from_slice(&out).unwrap();
+        let bucket = &val["groups"][0]["buckets"][0];
+        assert_eq!(bucket["remainingFraction"], json!(1.0));
+        assert!(bucket.get("resetTime").is_none());
+        assert_eq!(bucket["disabled"], json!(false));
+    }
+
+    #[test]
+    fn rewrite_quota_response_skips_unrelated_or_invalid_payloads() {
+        assert!(rewrite_quota_response("/v1internal:streamGenerateContent", b"{}").is_none());
+        assert!(rewrite_quota_response("/v1internal:fetchAvailableModels", b"not json").is_none());
+        assert!(
+            rewrite_quota_response("/v1internal:fetchAvailableModels", b"{\"models\":{}}")
+                .is_none()
+        );
     }
 }
